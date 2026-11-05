@@ -34,6 +34,10 @@ run "silence_is_treated_as_failure_for_heartbeats" {
     condition     = aws_cloudwatch_metric_alarm.lambda_errors["processor-errors"].treat_missing_data == "notBreaching"
     error_message = "No errors reported means healthy for error alarms."
   }
+  assert {
+    condition     = !aws_cloudwatch_metric_alarm.alert_runner_silent.actions_enabled && !aws_cloudwatch_metric_alarm.logs_stale.actions_enabled
+    error_message = "Heartbeats stay quiet while the schedules are paused."
+  }
 }
 
 run "only_this_accounts_cloudwatch_can_publish" {

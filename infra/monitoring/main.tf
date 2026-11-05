@@ -26,6 +26,12 @@ variable "alert_email" {
   default     = ""
 }
 
+variable "heartbeats_enabled" {
+  description = "Paused on November 5, 2026 with the schedules, since a stopped runner trips these alarms. Set true to resume."
+  type        = bool
+  default     = false
+}
+
 provider "aws" {
   region              = "us-east-1"
   allowed_account_ids = [var.expected_account_id]
@@ -143,6 +149,7 @@ resource "aws_cloudwatch_metric_alarm" "alert_runner_silent" {
   threshold           = 1
   comparison_operator = "LessThanThreshold"
   treat_missing_data  = "breaching"
+  actions_enabled     = var.heartbeats_enabled
   alarm_actions       = [aws_sns_topic.health.arn]
   ok_actions          = [aws_sns_topic.health.arn]
 }
@@ -162,6 +169,7 @@ resource "aws_cloudwatch_metric_alarm" "logs_stale" {
   threshold           = 1
   comparison_operator = "LessThanThreshold"
   treat_missing_data  = "breaching"
+  actions_enabled     = var.heartbeats_enabled
   alarm_actions       = [aws_sns_topic.health.arn]
   ok_actions          = [aws_sns_topic.health.arn]
 }
