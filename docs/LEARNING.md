@@ -1,43 +1,23 @@
-# Learning notes
+# Lessons learned
 
-This is a place for questions and observations as we build. The questions below are things to work through together, not claims that every topic has already been learned.
+What building this taught me, in plain terms.
 
-## Things to explain using our project
+**Logging on is not the same as logs arriving.** I first confirmed the trail was logging, then waited for files and found my own test action inside one. Only the second check proves collection works.
 
-- What is inside a CloudTrail event, and which fields does our detection use?
-- Why does the log bucket need both a delivery policy and public-access blocking?
-- What does Terraform state keep track of, and why do we keep it out of Git?
-- Why do we write Parquet instead of querying every raw JSON file?
-- What does grouping files by day and region help with?
-- How is a made-up detection test different from seeing a real alert fire?
+**A budget alert does not stop spending.** It only warns. The real cost control is pausing schedules and tearing the lab down when done.
 
-## Observations from the build
+**A missing MFA value is not "No".** The no MFA rule only fires when a console login explicitly records no MFA. Treating missing data as a finding would create false alarms.
 
-**Logging being on and a file being delivered are separate checks.** We first confirmed that the trail was logging, then waited for files and found our harmless API action inside one of them.
+**Running the same input twice can count events twice.** The processor checks file hashes and reuses a finished snapshot for an exact rerun, and the alert runner records every finding it has sent so Slack never gets the same one twice.
 
-**A budget warning does not stop spending.** The account has monthly alerts, while our project budget covers the whole build. We still need to watch the total.
+**New permissions can need a fresh session.** After I attached the Athena policy, IAM's simulator allowed the actions, but my existing session was still denied. Refreshing the login fixed it without widening the policy.
 
-**A missing MFA value is not the same as “No.”** Our rule only flags a successful console login when the event explicitly records no MFA.
+**Athena needs files plus a description of them.** S3 holds the Parquet files, Glue describes their columns and partitions, and Athena uses both. I compared row counts with the local output to make sure they agreed.
 
-**Running the same input twice can count events twice.** The local processor checks for repeated events and reuses a completed output for an exact rerun. We still need to consider how that should work for automatic cloud processing.
+**A query finding is not yet an alert.** Finding something with SQL is one step. Scheduling the query, deciding when to notify, and confirming the message arrives are separate steps, which is why alerting became its own module.
 
-**Changing permissions and refreshing a session were separate steps here.** After we attached the Athena/Glue policy, IAM's simulator allowed the actions, but the existing temporary session still failed. We refreshed the developer login and checked access again before deploying.
+**Time zones break things quietly.** My first Splunk import read the times but used my computer's time zone, which shifted every event. Setting UTC explicitly fixed it.
 
-**Athena needs both files and a description of them.** S3 holds our Parquet files. Glue describes their fields and partitions, and Athena uses that information to run SQL. We checked the row counts against the local outputs to make sure they agreed.
+**Extracting JSON twice duplicates fields.** Splunk had already extracted the JSON, and running `spath` again doubled the values. I removed the extra step from the searches.
 
-**A query finding is only one part of an alert.** Our synthetic no-MFA event is found by SQL in Athena. Scheduling that query, deciding when to notify, and checking the notification are still separate tasks.
-
-## Tradeoffs to revisit
-
-- Is manual processing enough for the first full demonstration, or would a small scheduled job help?
-- Which detections are worth adding now that the first one works in Athena?
-- How much Splunk and AI work fits the learning goals and budget?
-- Is the current amount of code easy enough to explain, and where could we simplify it?
-
-## Reflections to add together
-
-What was confusing, what was useful, and what we would do differently: **To be documented** after reviewing the working pieces.
-
-**Parsing a timestamp and interpreting its time zone are separate checks.** Our first Splunk import recognized the date and clock time but used the computer time zone. Explicit GMT settings fixed the new import.
-
-**Extracting JSON twice can change the fields.** Splunk had already extracted our JSON. Adding `spath` again produced duplicate field values, so we removed that extra extraction from the searches.
+**Debug with the logs, not guesses.** When GitHub's OIDC login failed, CloudTrail's `AssumeRoleWithWebIdentity` events showed exactly what GitHub sent, which fixed the trust policy in one change.

@@ -1,37 +1,35 @@
-# Why we chose these things
+# Design decisions
 
-These are short notes about our choices as we build. They can change if we find a simpler approach that helps us learn the same thing.
+Short notes on the main choices and why I made them.
 
-## Keep MFA enabled
+## Keep MFA on
 
-We want our real account to be secure while we learn. The no-MFA login rule uses made-up events for now. We can practice detecting a weakness without leaving our normal sign-in unprotected.
+The real account stays protected. The no MFA login rule is tested with made up events, so I could practice detecting a weakness without creating one.
 
-## Build one useful piece at a time
+## Build one piece at a time
 
-We are working in larger pieces and reviewing them together. The first piece was collecting logs. The next was cleaning a small sample locally. We do not need to add every tool at once.
+I added one working piece before starting the next: log collection, then local cleaning, then Athena, then Splunk, then automation, then alerting. Each step was checked in AWS before moving on.
 
-## Use a separate log bucket and trail
+## Use a separate bucket and trail
 
-Our project has its own S3 bucket and CloudTrail trail. That makes it easier to see what Terraform created and what needs to be removed later. The existing account trail is left alone. Terraform also checks the account ID to help us avoid deploying to the wrong account.
+The project has its own S3 bucket and CloudTrail trail, so everything Terraform created is easy to see and remove. The existing account trail was left alone. Terraform also checks the account ID so it cannot deploy to the wrong account.
 
 ## Make deleting logs a deliberate step
 
-The bucket keeps versions of its objects. Terraform does not empty it during cleanup unless we first turn on the deletion option. That gives us a chance to save useful evidence before removing the lab. The actual cleanup still needs to be tested.
+The bucket keeps object versions, and Terraform will not empty it unless deletion is switched on first. That leaves time to save evidence before teardown.
 
-## Test locally before adding more cloud services
+## Test locally before using the cloud
 
-Local tests let us check the Python code without making AWS calls. Terraform mock tests check the planned settings without creating resources. We also checked the real bucket and a delivered log, because passing a local test does not show that AWS delivery works.
+Python unit tests and Terraform mock tests run without touching AWS. I still verified the real bucket and a delivered log, because a passing local test does not prove AWS delivery works.
 
-## Start with a complete dataset per run
+## One complete dataset per run
 
-For now, each run creates a folder containing all its cleaned data. Exact repeats are counted once. If two copies have the same event ID and account but different contents, we set both aside to inspect later.
+Each run writes a full, self contained snapshot. Exact repeats count once, and conflicting copies are set aside instead of guessed. This kept the first version simple and easy to check.
 
-Rerunning the same input reuses the existing output after checking its files. New input needs a new output folder. This is manageable for our small samples; keeping track of new events over time will need more work.
+## Store times in UTC
 
-## Keep timestamps understandable
+Event times are converted to UTC before files are grouped by day, so partitions match no matter where the code runs. See [DATA_MODEL.md](DATA_MODEL.md).
 
-We convert event times to UTC before grouping files by day. The Parquet timestamp uses milliseconds for the initial Athena table, and a separate text field keeps any supported extra digits. The [data notes](DATA_MODEL.md) explain the details if we need to revisit this.
+## Upload to Splunk by hand first
 
-## Try a small Splunk upload before a collector
-
-Splunk is already installed locally. We will first upload small JSON files, check the fields, and compare the search result with Athena. That lets us learn Splunk's part of the project before adding an HTTP Event Collector token or automatic forwarding. A separate lab index keeps the project apart from existing Splunk data.
+Splunk was already installed locally. Uploading small files first let me check the fields and compare results with Athena before considering automatic forwarding. A separate index keeps the project apart from other Splunk data.

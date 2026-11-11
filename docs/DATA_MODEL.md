@@ -1,20 +1,18 @@
-# How we clean and store the logs
+# How the logs are cleaned and stored
 
-We start with a small set of CloudTrail files and turn each good event into one row. The original logs stay unchanged so we can go back and check our work. This step runs on our computer for now. VPC Flow Logs will need their own reader later.
+The processor turns each valid CloudTrail event into one row in a Parquet table. The original logs are never changed, so every result can be checked against its source. The same code runs on my computer and inside the processing Lambda.
 
-Some terms used below:
+Terms used below:
 
-- **Normalize:** give events the same field names and data types.
-- **Partition:** put related rows in folders, such as one folder per day and region.
-- **Quarantine:** set bad or conflicting records aside so we can inspect them.
-- **Snapshot:** the complete output folder from one run.
-- **Manifest:** a small report listing output files and record counts.
+- **Normalize:** give every event the same field names and types.
+- **Partition:** group rows into folders, one per day and region, so queries read less data.
+- **Quarantine:** set bad or conflicting records aside for inspection.
+- **Snapshot:** the complete output of one run.
+- **Manifest:** a small file listing the output files and record counts.
 
-The detailed notes below are here to help us follow the code. We can revisit these choices as we get more experience with real logs.
+## Run it locally
 
-## Run it
-
-From the repository root, with Python 3.11 or newer:
+With Python 3.11 or newer, from the repository root:
 
 ```powershell
 python -m venv .venv
@@ -23,11 +21,9 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-On Linux/macOS, use `.venv/bin/python` in place of the Windows interpreter path. The installed `cloud-detection` command accepts the same arguments as `python -m cloud_detection`.
+`--input` can be repeated, or pointed at a folder of `.json` and `.json.gz` files.
 
-Use repeated `--input` arguments to combine files, or pass a directory to discover `.json` and `.json.gz` files recursively. CloudTrail digest documents are not event envelopes and are rejected if included; point the command at event logs, not digest folders. Keep outputs outside input directories so replay cannot ingest its own metadata.
-
-## Snapshot layout
+## Output layout
 
 ```text
 snapshot/
@@ -41,71 +37,58 @@ snapshot/
   _SUCCESS
 ```
 
-We derive partitions from the event's UTC time and source region, not the time the file arrives. Partition fields are encoded in Hive-style directory names and omitted from the Parquet payload. Files use Snappy compression and an explicit Arrow schema, so a column that happens to contain only nulls does not change type between runs.
-
-`event_time` is stored as a UTC timestamp with millisecond precision for the initial Athena table. Submillisecond digits are retained in `event_time_iso`, up to Python's supported microsecond precision. Higher-precision input is rejected rather than silently losing digits. Partition dates use the UTC instant before precision reduction.
-
-The timestamp and partition choices follow [Athena's timestamp guidance](https://docs.aws.amazon.com/athena/latest/ug/data-types-timestamps.html), [Athena engine precision considerations](https://docs.aws.amazon.com/athena/latest/ug/engine-versions-reference-0003.html), and [Arrow's Parquet writer documentation](https://arrow.apache.org/docs/python/generated/pyarrow.parquet.write_table.html).
+Partitions come from the event's own UTC time and region, not from when the file arrived. Files use Snappy compression and a fixed schema, so a column that happens to be empty never changes type.
 
 ## What one row contains
 
-The deduplication key is `(account_id, event_id)`. Account ID comes from `recipientAccountId`, falling back to the identity's account. When neither is present, it stays null and events are deduplicated by event ID within that unknown-account group. This assumes CloudTrail event IDs identify the same event; it does not infer identity from timestamps or source IPs.
-
-| Field | Parquet type | Meaning |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| event_id | string, required | CloudTrail event ID |
-| event_time | timestamp in milliseconds, required | UTC instant, with submillisecond digits removed |
-| event_time_iso | string, required | UTC ISO representation retaining supported source precision |
-| event_source | string, required | AWS service that produced the event |
-| event_name | string, required | Action name |
-| account_id | nullable string | Recipient account, or identity account fallback |
-| source_ip | nullable string | CloudTrail source address; can also be a service name |
-| principal | nullable string | Identity ARN, falling back to principal ID |
-| principal_type | nullable string | CloudTrail identity type |
-| outcome | string, required | success, failure, or unknown |
-| error_code | nullable string | AWS error code, when present |
-| mfa_used | nullable boolean | Explicit console-login MFA evidence only |
-| event_date | partition string | UTC event day |
-| region | partition string | Validated source AWS region |
+| event_id | string | CloudTrail event ID |
+| event_time | timestamp (ms) | When it happened, in UTC |
+| event_time_iso | string | Same time with full source precision |
+| event_source | string | AWS service, such as `iam.amazonaws.com` |
+| event_name | string | Action, such as `AttachUserPolicy` |
+| account_id | string, optional | Account the event belongs to |
+| source_ip | string, optional | Caller address, or a service name |
+| principal | string, optional | Who did it (identity ARN) |
+| principal_type | string, optional | Kind of identity, such as `IAMUser` or `Root` |
+| outcome | string | success, failure, or unknown |
+| error_code | string, optional | AWS error, when there was one |
+| mfa_used | boolean, optional | MFA on a console login, only when the event says so |
+| event_date, region | partition | UTC day and region |
 
-For console logins, success/failure comes from the console response or an error code; a missing result remains unknown. For other API events, an error code means failure, and absence of an error code is classified as success. That is an event outcome convention, not an independent authorization check.
+Two rules matter for detections:
 
-MFA `Yes` and `No` are mapped to true and false for console login events. Missing or unrecognized strings remain null. API-session MFA context and federated identity assurance are separate concerns; we do not interpret them as console-login MFA evidence.
+- **Outcome.** Console logins use the login response. Other API calls count as failures only when there is an error code.
+- **MFA.** `Yes` and `No` become true and false. A missing value stays empty and is never treated as "No", so the no MFA rule only fires on explicit evidence.
 
-## Data quality and quarantine
+## Data quality
 
-- Missing IDs, source/action/region fields, invalid timestamps, invalid field types, malformed nested objects, and unsafe region strings are rejected individually. Valid neighboring records continue.
-- Unreadable gzip, invalid JSON, or missing `Records` envelopes are counted as failed documents. Their bytes are not copied into the quarantine file; the original input and its content hash remain the reference.
-- Exact repeated records sharing an event key produce one accepted row. JSON object key order does not affect equality.
-- If records sharing a key have different canonical raw content, every copy in that group is quarantined. We do not pick a winner or count those copies as accepted duplicates.
-- The manifest reconciles `records_seen = accepted_records + duplicate_records + quarantined_records`. Failed documents have a separate count because their record count is unknown.
+- Records with missing IDs, bad timestamps, or invalid fields are rejected one at a time. Valid records next to them still load.
+- Unreadable files (bad gzip or JSON) are counted as failed documents.
+- Exact duplicates become one row. Duplicates that share an event ID but differ in content are all quarantined, so the processor never guesses which one is right.
+- The manifest always balances: records seen = accepted + duplicates + quarantined.
 
-Quarantine entries include reason, source-content hash, record index, and raw record where parsing succeeded. These files can contain sensitive account details. Keep them private with the inputs; do not commit them. The console command prints aggregate counts only.
+Quarantine files can contain account details, so they stay private and out of Git.
 
-## What happens when we run it again
+## Running it again
 
-The input fingerprint includes source-file hashes, pipeline version, and input limits. Repeating the exact input set against a complete snapshot checks the manifest hash and every listed artifact hash, rejects unexpected Parquet files, and reuses the existing output. New inputs require a new output directory. Incomplete or corrupt outputs are refused rather than overwritten.
+Running the exact same input reuses the existing output after checking every file's hash. New input needs a new output folder. Output is written to a temporary folder and renamed into place when complete, so a failed run never leaves a half written snapshot. The command exits with 2 when any records were rejected, and 0 when the snapshot is clean.
 
-Publication writes into a temporary sibling directory, then renames the completed snapshot into place. Consumers must require `_SUCCESS` and its matching manifest. `_SUCCESS` means the run completed, not that every source record was valid. The CLI returns status 2 when a completed snapshot contains rejected documents or records, and status 0 for a clean snapshot. Fatal input-limit and output errors do not publish a partial snapshot.
+Default limits are 1,000 files, 8 MiB per document, and 64 MiB in total. Larger workloads would need streaming.
 
-Deduplication applies within one snapshot. Do not point a query at multiple overlapping snapshots and assume cross-snapshot deduplication. This design is a local, single-writer checkpoint; it is not an S3 transaction protocol or a replacement for a persistent ingestion ledger.
+## SQL
 
-Limits: at most 1,000 source files, 8 MiB compressed/plain and decompressed bytes per document, and 64 MiB total parsed document bytes by default. Limits constrain input size rather than exact process memory. We retain a snapshot's event groups in memory, so larger workloads need streaming or persistent state. There is no incremental merge, file compaction, automated source retry, or star-schema dimension layer yet.
+- `sql/schema/security_events.sql` is the table definition template. Terraform creates the real Glue tables.
+- `sql/detections/console_login_without_mfa.sql` takes a start day, end day, and region as parameters, so no input is ever pasted into the SQL.
 
-## Getting ready to query with SQL
+I tested the SQL locally with DuckDB first, then in Athena. Both gave the same results. See [ATHENA.md](ATHENA.md).
 
-`sql/schema/security_events.sql` defines the external-table template and Hive partitions. Replace its location with one selected snapshot's `parquet/` prefix after cloud publication. Keep quarantine and manifests outside the table location.
+## Results
 
-`sql/detections/console_login_without_mfa.sql` uses three positional parameters: start UTC day, end UTC day, and region. Dates are strings in ISO day format, and Athena string execution parameters need single quotes around their values. See [AWS's parameter documentation](https://docs.aws.amazon.com/athena/latest/ug/querying-with-prepared-statements.html). The partition filters bound the selected scope, and our deployed workgroup adds a 10 MiB scan limit per query.
+- Three real CloudTrail files gave 26 accepted records with no duplicates or rejects, and SQL read back all 26.
+- The real sample had no logins without MFA. I did not create an insecure login to make one.
+- The three event synthetic sample produced exactly one no MFA finding.
+- Running the same input again reused the snapshot without writing new files.
 
-We tested this SELECT against Parquet using DuckDB, then ran it in Athena against separate real and synthetic tables. The Athena checks matched our local results. The standalone DDL file remains a reference template; Terraform created the actual Glue tables and registered their partitions. See [the Athena steps and results](ATHENA.md).
-
-## Observed results
-
-- All 26 Python tests passed, including real Parquet round trips, UTC partitioning, rejection handling, duplicate/conflict behavior, replay integrity, and SQL detection behavior.
-- Three downloaded live CloudTrail files yielded 26 accepted records, no duplicates, no rejects, and one partition. SQL read back all 26 rows.
-- The live sample yielded no no-MFA login findings. We did not manufacture a live insecure login.
-- The three-event synthetic fixture yielded exactly one no-MFA finding through the SQL query.
-- Exact replay of the live sample reused the existing snapshot without creating new dataset files.
-
-See the [local verification summary](evidence/data-layer-verification.json) and the later [Athena results](evidence/athena-verification.json). The selected samples are now in a private analytics bucket. Account logs and live Parquet files remain outside Git.
+See the [local evidence](evidence/data-layer-verification.json).

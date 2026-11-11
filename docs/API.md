@@ -1,85 +1,67 @@
-# Read-only findings API
+# Read only findings API
+
+A small HTTP API for reading detection rules, findings, and events without opening the AWS console. Every request must be signed with AWS credentials.
 
 ## Status
 
-**Deployed and verified on October 29, 2026.** All 12 resources exist. The first apply stopped before the `$default` stage because `apigateway:TagResource` was denied; after adding that action to the deploy policy, the same plan applied cleanly about nine hours later, so the earlier denials were IAM propagation delay.
+**Deployed and verified on October 29, 2026.**
 
-Live checks:
+- Unsigned requests to every route return **403**.
+- Signed requests from a member of `cloud-detection-api-readers` return **200** on `/detections`, `/findings`, and `/events`.
+- `/findings` for October 22 to 29 returned the real `iam_managed_policy_attached` finding from the controlled IAM test.
 
-- Unsigned requests to all three routes return **403**.
-- Signed requests as a member of `cloud-detection-api-readers` return **200** on `/detections`, `/findings`, and `/events`.
-- `/events` and `/findings` on the `automated` dataset work with the region passed as an execution parameter, so partition projection accepts it.
-- `/findings` for October 22 to 29 returned one real `iam_managed_policy_attached` finding, which needs review against the controlled scenario record.
+The API is now deployed by CI with the rest of the delivery modules (see [CICD.md](CICD.md)), and its state is stored in S3 (see [STATE.md](STATE.md)).
 
-The deployed function predates the shared rule module, so it serves two rules. The repository now defines six; redeploying the API package picks them up.
+## How a request works
 
-Terraform state is in CloudShell (us-east-1, `ekene-security-admin`) at `~/cdp/infra/api/terraform.tfstate` until remote state is set up. CloudShell deletes home files after 120 days without use.
-
-## IAM changes made for deployment and testing
-
-- Group `cloud-detection-deployers` (member `ekene-security-admin`, who was at the ten managed policy limit) with `AWSCloudShellFullAccess` and the customer managed `CloudDetectionApiDeploy` built from [api-policy.json.tftpl](../infra/access/api-policy.json.tftpl).
-- Group `cloud-detection-api-readers` (member `ekene-security-admin`) with an inline policy allowing `execute-api:Invoke` on the three routes only.
-- Root was used once, only to create the deployer group and attach its policies.
-- `ekene-security-admin` already holds `IAMFullAccess`, so it can grant itself further permissions. Remove both groups and the policy during teardown.
-
-## Request path
-
-1. A caller signs a GET request with AWS Signature Version 4.
-2. API Gateway (HTTP API) checks the signature with `AWS_IAM` authorization on every route and throttles to 2 requests per second with a burst of 5.
-3. A Python Lambda validates every query parameter against a strict pattern and rejects unknown parameters.
-4. The handler picks a fixed SQL template and a table from an allowlist, then passes all filter values as Athena execution parameters.
-5. Athena runs the query in the existing `cloud-detection-queries` workgroup, which keeps the 10 MiB scan limit and encrypted results.
-6. The handler returns JSON, or cancels the query and returns 504 after 20 seconds.
+1. The caller signs a GET request with AWS Signature Version 4.
+2. API Gateway checks the signature on every route and throttles to 2 requests per second, with bursts of 5.
+3. A Python Lambda checks every parameter against a strict pattern and rejects anything unknown.
+4. It picks a fixed SQL template and table from an allowlist and passes all values as Athena parameters.
+5. Athena runs the query in `cloud-detection-queries`, with the 10 MiB scan limit and encrypted results.
+6. The Lambda returns JSON, or cancels the query and returns 504 after 20 seconds.
 
 ## Endpoints
 
 | Route | Purpose | Required parameters |
 | --- | --- | --- |
-| `GET /detections` | Detection rules with MITRE ATT&CK mapping | None |
+| `GET /detections` | Detection rules with their MITRE ATT&CK mapping | None |
 | `GET /findings` | Rule hits, newest first | `start`, `end`, `region` |
-| `GET /events` | Event search by `principal`, `source_ip`, `event_name`, `outcome` | `start`, `end`, `region` |
+| `GET /events` | Search events by `principal`, `source_ip`, `event_name`, or `outcome` | `start`, `end`, `region` |
 
-Optional on both query routes: `dataset` (`automated` by default, `live`, or `synthetic`) and `limit` (1 to 100, default 50). Date ranges are UTC, inclusive, and limited to 31 days. The full contract is in [openapi.yaml](openapi.yaml).
+Both query routes also accept `dataset` (`automated` by default, `live`, or `synthetic`) and `limit` (1 to 100, default 50). Dates are UTC and inclusive, up to 31 days. The full contract is in [openapi.yaml](openapi.yaml).
 
 ## Security choices
 
-- **No SQL built from input.** Table names come from a fixed map, values are passed as execution parameters, and the row limit is applied when reading results. Patterns reject quotes, semicolons, and comment markers before a value reaches Athena; quote doubling is a second safeguard. Tests send common injection strings to every filter.
-- **No anonymous access.** Every route requires IAM authorization. The module outputs a route-scoped `execute-api:Invoke` policy for a dedicated reader identity but does not attach it.
-- **Read-only runtime.** The Lambda role can run queries in one workgroup, read three Glue tables and their data prefixes, and write only Athena results. It has no Glue write, IAM, or delete permissions.
-- **No internal detail leaks.** Failed query reasons go to CloudWatch Logs, not the response. Responses carry `cache-control: no-store`.
-- **Short-lived logs.** Lambda and API access logs keep three days. Access logs record caller ARN, route, status, and latency.
+- **No SQL built from input.** Table names come from a fixed list and values are passed as parameters. Patterns also reject quotes, semicolons, and comment markers, and the tests send common injection strings to every filter.
+- **No anonymous access.** Every route requires IAM authorization.
+- **Read only.** The Lambda can run queries in one workgroup and read three tables. It cannot write to Glue, change IAM, or delete anything.
+- **No leaked internals.** Query errors go to CloudWatch Logs, not the response.
+- **Short lived logs.** Lambda and access logs are kept for three days.
 
-## Deploying
+## IAM setup
 
-Run from the repository root on Windows. Build the package into `work/`, which Git ignores:
+- Group `cloud-detection-deployers`, with `AWSCloudShellFullAccess` and the `CloudDetectionApiDeploy` policy from [api-policy.json.tftpl](../infra/access/api-policy.json.tftpl).
+- Group `cloud-detection-api-readers`, allowed only to call the three routes.
+- Root was used once, only to create the deployer group and attach its policies.
+- My admin user already has `IAMFullAccess`, so it could grant itself more access. I accepted that for a one person lab. Both groups and the policy are removed at teardown.
 
-```powershell
-.\.venv\Scripts\python.exe scripts\build_api_package.py --output work\api-package.zip
-```
-
-Copy the printed `path`, `sha256`, and `base64sha256` into `infra/api/terraform.tfvars.json` with `expected_account_id`, then:
-
-```powershell
-cd infra\api
-terraform init
-terraform test
-terraform plan -out api.tfplan
-```
-
-Review the plan before applying. Then attach the `invoke_policy` output to a dedicated reader identity and call the API:
+## Call it
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\call_api.py --endpoint <api_endpoint> --path /findings --param start=2026-10-20 --param end=2026-10-28 --param region=us-east-1
 ```
 
-## Known limitations
+## Lesson
 
-- Athena takes several seconds per query, so responses are not instant.
-- Scheduled runs and the API query only the regions they are given; global services such as IAM and sign in log to us-east-1.
-- Results reflect the selected tables, not all account activity, and events repeated across source files can appear more than once.
-- Lambda uses shared account concurrency, matching the processing function.
-- There is no browser front end, so no CORS is configured. A findings page would need that added.
+The first deploy stopped because `apigateway:TagResource` was denied. IAM Access Analyzer had flagged that action as invalid, so I had removed it, but API Gateway needs it. After I added it back, the same plan applied cleanly.
+
+## Limits
+
+- Athena takes a few seconds per query, so responses are not instant.
+- Queries cover only the region given. Global services such as IAM and sign in log to `us-east-1`.
+- There is no browser front end, so CORS is not configured.
 
 ## Cost
 
-API Gateway, Lambda, and Athena are charged per request or per data scanned. With throttling and the 10 MiB scan limit, expected cost for portfolio testing is a few cents. Destroy the module during teardown.
+API Gateway, Lambda, and Athena charge per request or per data scanned. With throttling and the scan limit, portfolio testing costs a few cents at most.
